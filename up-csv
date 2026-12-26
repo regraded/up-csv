@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Export Up Bank transactions for a date range to CSV."""
+
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta
+from datetime import time as clock
+from decimal import Decimal
+
+API = "https://api.up.com.au/api/v1"
+TOKEN_PAGE = "https://api.up.com.au/getting_started"
+MAX_ATTEMPTS = 5
+COLUMNS = [
+    "date", "time", "account", "description", "message", "amount", "currency",
+    "status", "settled_date", "type", "category", "tags", "transfer_account",
+    "foreign_amount", "foreign_currency", "raw_text", "note", "account_id",
+    "transaction_id",
+]
+
+
+class UpError(Exception):
+    pass
+
+
+def get(url, token):
+    # Pagination URLs come from responses: never send the token elsewhere.
+    if not url.startswith(API + "/"):
+        raise UpError(f"Refusing to send token to unexpected URL: {url}")
+    request = urllib.request.Request(
+        url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    )
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise UpError(f"Up rejected the token. Check UP_TOKEN, or get a new one at {TOKEN_PAGE}")
+            if (e.code != 429 and e.code < 500) or attempt == MAX_ATTEMPTS:
+                raise UpError(f"Up API returned HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt == MAX_ATTEMPTS:
+                raise UpError(f"Could not reach Up: {getattr(e, 'reason', e)}")
+        time.sleep(2 ** (attempt - 1))
+
+
+def get_all(path, token, **params):
+    url = f"{API}{path}?{urllib.parse.urlencode({'page[size]': 100, **params})}"
+    while url:
+        page = get(url, token)
+        yield from page["data"]
+        url = page["links"]["next"]
+
+
+def pick_accounts(accounts, wanted):
+    """Resolve names or IDs to account IDs."""
+    ids = []
+    for want in wanted:
+        matches = [
+            a["id"] for a in accounts
+            if want == a["id"]
+            or want.casefold() == a["attributes"]["displayName"].strip().casefold()
+        ]
+        if not matches:
+            raise UpError(f"No account called '{want}'. Run --list-accounts to see them.")
+        if len(matches) > 1:
+            raise UpError(f"'{want}' matches {len(matches)} accounts. Use an ID from --list-accounts.")
+        if matches[0] not in ids:
+            ids.append(matches[0])
+    return ids
+
+
+def local(timestamp):
+    return datetime.fromisoformat(timestamp).astimezone()
+
+
+def to_row(tx, names):
+    a, rel = tx["attributes"], tx["relationships"]
+    created = local(a["createdAt"])
+    foreign = a["foreignAmount"] or {}
+    transfer = rel["transferAccount"]["data"]
+    account_id = rel["account"]["data"]["id"]
+    return {
+        "date": created.date().isoformat(),
+        "time": created.strftime("%H:%M:%S"),
+        "account": names.get(account_id, account_id),
+        "description": a["description"],
+        "message": a["message"],
+        "amount": a["amount"]["value"],
+        "currency": a["amount"]["currencyCode"],
+        "status": a["status"],
+        "settled_date": local(a["settledAt"]).date().isoformat() if a["settledAt"] else "",
+        "type": a.get("transactionType"),
+        "category": (rel["category"]["data"] or {}).get("id"),
+        "tags": "; ".join(t["id"] for t in rel["tags"]["data"]),
+        "transfer_account": names.get(transfer["id"], transfer["id"]) if transfer else "",
+        "foreign_amount": foreign.get("value"),
+        "foreign_currency": foreign.get("currencyCode"),
+        "raw_text": a["rawText"],
+        "note": (a.get("note") or {}).get("text"),
+        "account_id": account_id,
+        "transaction_id": tx["id"],
+    }
+
+
+def show_progress(text):
+    """Redraw a one-line status; silent when stderr is not a terminal."""
+    if sys.stderr.isatty():
+        print(f"\r\033[K{text}", end="", file=sys.stderr, flush=True)
+
+
+def download(paths, token, params, since, until):
+    transactions = []
+    show_progress("Downloading transactions...")
+    try:
+        for path in paths:
+            for tx in get_all(path, token, **params):
+                created = local(tx["attributes"]["createdAt"])
+                if since <= created < until:
+                    transactions.append(tx)
+                    # Up returns newest first and gives no total, so show the date reached.
+                    if len(transactions) % 25 == 0:
+                        show_progress(f"Downloading transactions... {len(transactions):,} "
+                                      f"(back to {created.date()})")
+    finally:
+        show_progress("")
+    transactions.sort(key=lambda tx: local(tx["attributes"]["createdAt"]))
+    return transactions
+
+
+def dollars(amount):
+    return f"{'-' if amount < 0 else ''}${abs(amount):,.2f}"
+
+
+def print_stats(rows, output, seconds):
+    print(f"Wrote {len(rows):,} transactions to {output} in {seconds:.1f}s")
+    if not rows:
+        return
+    # Transfers between Up accounts are neither income nor spending.
+    external = [Decimal(r["amount"]) for r in rows if not r["transfer_account"]]
+    money_in = sum(x for x in external if x > 0)
+    money_out = -sum(x for x in external if x < 0)
+    held = sum(r["status"] == "HELD" for r in rows)
+    accounts = {}
+    for r in rows:
+        accounts.setdefault(r["account_id"], [r["account"], 0])[1] += 1
+
+    print()
+    stats = [
+        ("Money in", dollars(money_in), ""),
+        ("Money out", dollars(money_out), ""),
+        ("Net", dollars(money_in - money_out), ""),
+        ("Between Up accounts", f"{len(rows) - len(external):,}", "  (not in the totals above)"),
+        ("Pending", f"{held:,}", ""),
+    ]
+    for label, value, remark in stats:
+        print(f"  {label:<19}    {value:>14}{remark}")
+    print("\n  By account")
+    for name, count in sorted(accounts.values(), key=lambda a: -a[1]):
+        print(f"  {count:>8,}  {name}")
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog="up-csv", description=__doc__,
+        epilog="Reads your Up personal access token from the UP_TOKEN environment variable.",
+    )
+    p.add_argument("--from", dest="start", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                   help="first day to include (required)")
+    p.add_argument("--to", dest="end", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                   default=date.today(), help="last day to include (default: today)")
+    p.add_argument("--account", action="append", metavar="NAME_OR_ID",
+                   help="account to export; repeat for several (default: all)")
+    p.add_argument("--output", metavar="FILE",
+                   help="CSV path (default: up_FROM_to_TO.csv)")
+    p.add_argument("--force", action="store_true", help="overwrite an existing file")
+    p.add_argument("--list-accounts", action="store_true", help="show your accounts and exit")
+    args = p.parse_args(argv)
+    if not args.list_accounts:
+        if not args.start:
+            p.error("--from is required")
+        if args.start > args.end:
+            p.error("--from must not be after --to")
+    return args
+
+
+def run(args):
+    token = os.environ.get("UP_TOKEN", "").strip()
+    if not token:
+        raise UpError(f"UP_TOKEN is not set. Get a token at {TOKEN_PAGE}")
+
+    output = args.output or f"up_{args.start}_to_{args.end}.csv"
+    if not args.list_accounts and os.path.exists(output) and not args.force:
+        raise UpError(f"{output} already exists. Use --force to overwrite.")
+
+    accounts = list(get_all("/accounts", token))
+    if args.list_accounts:
+        for a in accounts:
+            info = a["attributes"]
+            print(f"{a['id']}  {info['accountType']:<13} {info['ownershipType']:<10} {info['displayName']}")
+        return
+
+    # Days are in this computer's timezone; --to covers the whole day.
+    since = datetime.combine(args.start, clock.min).astimezone()
+    until = datetime.combine(args.end + timedelta(days=1), clock.min).astimezone()
+    params = {
+        "filter[since]": since.isoformat(),
+        "filter[until]": until.isoformat(),
+        "filter[accountStatus]": "ALL",  # include earlier lifecycles of savers
+    }
+    paths = ["/transactions"]
+    if args.account:
+        paths = [f"/accounts/{i}/transactions" for i in pick_accounts(accounts, args.account)]
+
+    started = time.monotonic()
+    transactions = download(paths, token, params, since, until)
+    names = {a["id"]: a["attributes"]["displayName"] for a in accounts}
+    rows = [to_row(tx, names) for tx in transactions]
+    # utf-8-sig so Excel displays emoji and accents correctly.
+    with open(output, "w" if args.force else "x", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    print_stats(rows, output, time.monotonic() - started)
+
+
+def main(argv=None):
+    try:
+        run(parse_args(argv))
+    except (UpError, OSError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
