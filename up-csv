@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import getpass
 import json
 import os
 import sys
@@ -42,7 +43,7 @@ def get(url, token):
                 return json.load(response)
         except urllib.error.HTTPError as e:
             if e.code == 401:
-                raise UpError(f"Up rejected the token. Check UP_TOKEN, or get a new one at {TOKEN_PAGE}")
+                raise UpError(f"Up rejected the token. Check it, or get a new one at {TOKEN_PAGE}")
             if (e.code != 429 and e.code < 500) or attempt == MAX_ATTEMPTS:
                 raise UpError(f"Up API returned HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
         except (urllib.error.URLError, TimeoutError) as e:
@@ -167,10 +168,24 @@ def print_stats(rows, output, seconds):
         print(f"  {count:>8,}  {name}")
 
 
+def get_token():
+    """Use UP_TOKEN if set, otherwise ask. The token is never saved."""
+    token = os.environ.get("UP_TOKEN", "").strip()
+    if not token and sys.stdin.isatty():
+        print(f"No Up token found. Get one at {TOKEN_PAGE}", file=sys.stderr)
+        try:
+            token = getpass.getpass("Paste your Up token (it stays hidden): ").strip()
+        except EOFError:
+            pass
+    if not token:
+        raise UpError(f"No Up token given. Get one at {TOKEN_PAGE}")
+    return token
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(
         prog="up-csv", description=__doc__,
-        epilog="Reads your Up personal access token from the UP_TOKEN environment variable.",
+        epilog="Uses the Up token in the UP_TOKEN environment variable, or asks for it if not set.",
     )
     p.add_argument("--from", dest="start", type=date.fromisoformat, metavar="YYYY-MM-DD",
                    help="first day to include (required)")
@@ -192,14 +207,11 @@ def parse_args(argv):
 
 
 def run(args):
-    token = os.environ.get("UP_TOKEN", "").strip()
-    if not token:
-        raise UpError(f"UP_TOKEN is not set. Get a token at {TOKEN_PAGE}")
-
     output = args.output or f"up_{args.start}_to_{args.end}.csv"
     if not args.list_accounts and os.path.exists(output) and not args.force:
         raise UpError(f"{output} already exists. Use --force to overwrite.")
 
+    token = get_token()
     accounts = list(get_all("/accounts", token))
     if args.list_accounts:
         for a in accounts:

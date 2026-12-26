@@ -31,23 +31,25 @@ On your computer, go to **[api.up.com.au/getting_started](https://api.up.com.au/
 
 Only one token can be active at a time, so generating a new one expires the old one.
 
-### 3. Set your token
+### 3. Run it
 
-1. Copy this command into your terminal exactly as it is, then press Enter. Don't put your token in it.
-
-   ```sh
-   printf "Up token: "; read -rs UP_TOKEN; export UP_TOKEN; echo
-   ```
-
-2. When you see the `Up token:` prompt, paste your token and press Enter. Nothing appears as you paste, which keeps your token hidden.
-
-3. Check that it worked by listing your accounts:
+1. List your accounts to check that everything works:
 
    ```sh
    ./up-csv --list-accounts
    ```
 
-The token is set until you close that terminal window.
+2. When it asks for your token, paste it and press Enter. Nothing appears as you paste, which keeps your token hidden.
+
+Your token is never saved, so the tool asks each time you run it.
+
+**Optional: enter it once per terminal window**
+
+Run this command exactly as it is, then paste your token at the `Up token:` prompt:
+
+```sh
+printf "Up token: "; read -rs UP_TOKEN; export UP_TOKEN; echo
+```
 
 ## Usage
 
@@ -126,8 +128,8 @@ You get a CSV with one row per transaction, oldest first.
 
 | Error | Fix |
 | :--- | :--- |
-| `UP_TOKEN is not set` | Repeat [step 3](#3-set-your-token) in this terminal window |
-| `Up rejected the token` | [Create a new token](https://api.up.com.au/getting_started), then repeat step 3 |
+| `No Up token given` | Run it again and paste your token when asked, or set `UP_TOKEN` |
+| `Up rejected the token` | Check your token, or [create a new one](https://api.up.com.au/getting_started). If you set `UP_TOKEN`, set it again |
 | `already exists` | Add `--force`, or pick another name with `--output` |
 | `matches 2 accounts` | Use the account's ID from `--list-accounts` |
 
